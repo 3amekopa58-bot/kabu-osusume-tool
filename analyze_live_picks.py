@@ -34,6 +34,9 @@ BASE_DIR = Path(__file__).parent
 STOP_PCT = -10.0
 HOLD_DAYS = 60
 ATR_MULTIPLE = 3.0
+# 4.4-83 のTZ修正が効き始めた最初のファイル。これ以降はファイル名が
+# 配信日（JST）で、使っている終値は前営業日。それより前はファイル名＝終値の日。
+TZFIX_FIRST_FILE = "20261022"
 
 
 def _pick_files() -> list:
@@ -81,7 +84,8 @@ def load_picks(top_n: int) -> pd.DataFrame:
             cand = cand.sort_values("total_score", ascending=False)
         for _, r in cand.head(top_n).iterrows():
             rows.append({"推奨日": date, "枠": 枠, "code": r["code"],
-                         "name": r.get("name"), "推奨価格": r.get("price")})
+                         "name": r.get("name"), "推奨価格": r.get("price"),
+                         "名前は配信日": name.replace("recommend_", "") >= TZFIX_FIRST_FILE})
     return pd.DataFrame(rows)
 
 
@@ -110,9 +114,22 @@ def main():
         d = p["推奨日"]
         if idx.tz is not None and d.tz is None:
             d = d.tz_localize(idx.tz)
-        pos = idx.searchsorted(d)
-        if pos >= len(idx) - 1:
+        # ⚠️ 2026-11-26: ファイル名の意味が 2026-10-22 で**反転している**。
+        #    4.4-83 のTZ修正（ランナーをJSTにした）より前は、JST早朝の実行で
+        #    `dt.date.today()` がUTCの前日を返していたため
+        #    **ファイル名＝使った終値の日**だった。
+        #    修正後は実行日（JST）が入るので **ファイル名＝配信日で、
+        #    使った終値は前営業日**になる。
+        #    実測で確認：recommend_20261022.csv の 7552 は 5,760円＝10/21の終値、
+        #    recommend_20261019.csv の 7552 は 5,780円＝10/19の終値。
+        #    どちらも「終値の日」に揃えないと出口判定が1日ずれる。
+        if p["名前は配信日"]:
+            dpos = int(idx.searchsorted(d, side="left")) - 1   # 直前の営業日
+        else:
+            dpos = int(idx.searchsorted(d))
+        if dpos < 0 or dpos >= len(idx) - 1:
             continue
+        pos = dpos
         entry = float(p["推奨価格"])
         # ATRから利確目標を出す（backtest/notify と同じ考え方）
         tr = pd.concat([h["High"] - h["Low"],
