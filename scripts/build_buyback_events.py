@@ -8,7 +8,16 @@
 
 出力: data/buyback_events.json  { "コード": ["提出日", ...] }
 
-使い方: python3 scripts/build_buyback_events.py [開始年] [終了年]
+⚠️ **一覧APIは直近1年ぶんしか使えない。** それより古い日付も200で返るが
+   docTypeCode が欠けた不完全なレコードになり、220（買付状況報告書）が
+   1件も取れない（2026-11-28に実測：2025-10-10・2024-10-10はいずれも0件）。
+   つまり**手元のJSONが、窓から外れた期間の唯一の記録**。だから常に追記で、
+   既存の日付を消さない。放置すると取り返せない穴があく。
+
+使い方:
+    python3 scripts/build_buyback_events.py                  # 前回の続きから今日まで（標準）
+    python3 scripts/build_buyback_events.py 2026-09-16 2026-11-28
+    python3 scripts/build_buyback_events.py 2016 2026        # 年指定（古い書式・いまは無意味）
 """
 import datetime as dt, json, sys, time
 from pathlib import Path
@@ -19,10 +28,36 @@ OUT = ROOT / "data" / "buyback_events.json"
 URL = "https://api.edinet-fsa.go.jp/api/v2/documents.json"
 SLEEP = 0.25
 
+def _parse(x):
+    """YYYY-MM-DD も YYYY も受ける（年なら1月1日）"""
+    if "-" in x:
+        return dt.date.fromisoformat(x)
+    return dt.date(int(x), 1, 1)
+
+
+def _range(ev):
+    """
+    照会する期間を決める。
+
+    引数なし＝**前回記録した最終日の翌日から今日まで**（追記運用の標準）。
+    一覧APIは直近1年しか中身が揃わないので、全期間の取り直しは意味がない。
+    """
+    today = dt.date.today()
+    a = [x for x in sys.argv[1:] if x[0].isdigit()]
+    if a:
+        start = _parse(a[0])
+        end = _parse(a[1]) if len(a) > 1 else today
+        if len(a) > 1 and "-" not in a[1]:          # 年指定なら年末まで
+            end = dt.date(end.year, 12, 31)
+    else:
+        dates = [x for v in ev.values() for x in v]
+        start = (dt.date.fromisoformat(max(dates)) + dt.timedelta(days=1)
+                 if dates else today - dt.timedelta(days=365))
+        end = today
+    return start, min(end, today)
+
+
 def main():
-    a = [x for x in sys.argv[1:] if x.isdigit()]
-    y0 = int(a[0]) if a else 2016
-    y1 = int(a[1]) if len(a) > 1 else dt.date.today().year
     key = [l.split("=", 1)[1].strip()
            for l in (ROOT / ".env").read_text(encoding="utf-8").splitlines()
            if l.startswith("EDINET_API_KEY=")][0]
@@ -31,9 +66,9 @@ def main():
     if OUT.exists():
         ev = json.loads(OUT.read_text(encoding="utf-8"))
         print(f"既存データ: {len(ev)}銘柄")
-    done = set()
-    d, end = dt.date(y0, 1, 1), dt.date(y1, 12, 31)
-    end = min(end, dt.date.today())
+    start, end = _range(ev)
+    d = start
+    print(f"照会範囲: {start} 〜 {end}")
     n_days = ok = 0
     while d <= end:
         if d.weekday() < 5:
