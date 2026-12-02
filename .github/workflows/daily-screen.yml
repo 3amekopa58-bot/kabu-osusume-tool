@@ -44,6 +44,12 @@ jobs:
         if: always()
         env:
           NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+          # ⚠️ 2026-12-02（4.4-89）: ntfy.sh は 200 を返したあと Firebase への
+          #    配信が 429 で弾かれ、端末に出ないことがある（ntfy#2249・iOSは
+          #    回避策なし）。片方が死んでも届くよう2経路に投げる。
+          #    未設定なら notify.py 側で黙ってスキップされる。
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
         run: python3 scripts/notify.py
 
       # 推奨結果を残す。これが無いと「その日に何を推奨したか」の記録が

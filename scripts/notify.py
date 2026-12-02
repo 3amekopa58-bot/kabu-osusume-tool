@@ -1,18 +1,56 @@
 """
 GitHub Actions から呼ばれる通知スクリプト。
 output/recommend_*.csv の最新ファイルを読み、上位のおすすめ銘柄を
-ntfy.sh 経由でプッシュ通知する。CSVが無い（screen.pyが失敗した）場合は
-エラー通知を送る。
+プッシュ通知する。CSVが無い（screen.pyが失敗した）場合はエラー通知を送る。
+
+⚠️ **経路は2本ある（ntfy.sh と Telegram）。理由＝ntfy.shが単独では信用できない。**
+   2026-12-02に判明（4.4-89）：ntfy.sh が送信を**HTTP 200で受け取ったあと**、
+   Firebase(FCM)への配信が `429 RESOURCE_EXHAUSTED` で弾かれて端末に出ない。
+   作者の追跡Issue binwiederhier/ntfy#2249（2026-11-27起票）によると
+   毎時 :55〜:23(UTC) の窓で**約43%が失敗**し、iOSは全通知がFirebase経由＝
+   回避策が無い（Androidの Instant delivery はiOSに存在しない）。
+   **失敗しても publish は成功扱いなので送信側からは気づけない。**
+   → 同じ本文を2経路へ投げ、片方が死んでも届くようにする。
+   どちらか一方でも成功すれば正常終了。**全経路が失敗したときだけ落とす**
+   （黙って届かない状態を二度と作らないため）。
+
+環境変数（無い経路は黙ってスキップ。ローカルは .env からも読む）:
+    NTFY_TOPIC          ntfy.sh のトピック名
+    TELEGRAM_BOT_TOKEN  BotFatherで発行したトークン
+    TELEGRAM_CHAT_ID    送信先のチャットID
 """
 
 import datetime as dt
 import glob
 import json
 import os
+import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
+
+def _load_dotenv() -> None:
+    """ローカル実行用に .env を読む（既にある環境変数は上書きしない）。
+
+    CIでは .env が無いので何もしない。値はログに出さない。
+    """
+    f = Path(__file__).resolve().parent.parent / ".env"
+    if not f.exists():
+        return
+    for line in f.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        os.environ.setdefault(k.strip(), v.strip())
+
+
+_load_dotenv()
+
 TOPIC = os.environ.get("NTFY_TOPIC", "").strip()
+TG_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
+TG_CHAT = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
 
 # 1枠あたりに出す銘柄数。スコア上位から何件を採るかで成績が変わることを
 # 26年13,630トレードで実測した（REQUIREMENTS 4.4-28）：
@@ -596,21 +634,66 @@ def fit_to_ntfy(msg: str) -> str:
     return out
 
 
+def _post(url: str, data: bytes, headers: dict = None) -> int:
+    req = urllib.request.Request(url, data=data, method="POST",
+                                 headers=headers or {})
+    with urllib.request.urlopen(req, timeout=15) as resp:
+        return resp.status
+
+
+def send_ntfy(message: str) -> int:
+    """ntfy.sh へ送る。
+
+    ⚠️ 200が返っても端末に届いたとは限らない（#2249）。到達は保証されない。
+    """
+    return _post(f"https://ntfy.sh/{TOPIC}", message.encode("utf-8"))
+
+
+def send_telegram(message: str) -> int:
+    """Telegram Bot API へ送る。
+
+    parse_mode は付けない。本文に `[1762]` や `*` が入るため、Markdown扱いに
+    すると構文エラーで400になる。本文はntfy用に4,096バイト以内へ丸めてある
+    ので、Telegramの4,096**文字**上限は常に満たす（バイト数≧文字数）。
+    """
+    body = urllib.parse.urlencode({
+        "chat_id": TG_CHAT,
+        "text": message,
+        "disable_web_page_preview": "true",
+    }).encode("utf-8")
+    return _post(f"https://api.telegram.org/bot{TG_TOKEN}/sendMessage", body,
+                 {"Content-Type": "application/x-www-form-urlencoded"})
+
+
 def main():
-    if not TOPIC:
-        print("NTFY_TOPIC が設定されていません。通知をスキップします。")
+    routes = []
+    if TOPIC:
+        routes.append(("ntfy", send_ntfy))
+    if TG_TOKEN and TG_CHAT:
+        routes.append(("telegram", send_telegram))
+    if not routes:
+        print("通知先が設定されていません（NTFY_TOPIC / TELEGRAM_*）。"
+              "通知をスキップします。")
         return
 
     message = build_message()
     print(f"送信メッセージ:\n{message}")
 
-    req = urllib.request.Request(
-        f"https://ntfy.sh/{TOPIC}",
-        data=message.encode("utf-8"),
-        method="POST",
-    )
-    with urllib.request.urlopen(req, timeout=15) as resp:
-        print(f"ntfy応答: {resp.status}")
+    ok, failed = [], []
+    for name, fn in routes:
+        try:
+            print(f"{name}応答: {fn(message)}")
+            ok.append(name)
+        except Exception as e:
+            # ⚠️ 1経路の失敗で止めない。残りに投げてから結果を判定する。
+            #    トークンやトピックが例外文に混ざらないよう型と理由だけ出す。
+            reason = getattr(e, "code", type(e).__name__)
+            print(f"⚠️ {name}送信に失敗: {reason}")
+            failed.append(name)
+
+    print(f"送信結果: 成功={ok or 'なし'} / 失敗={failed or 'なし'}")
+    if not ok:
+        raise SystemExit(f"全経路の送信に失敗しました: {failed}")
 
 
 if __name__ == "__main__":
