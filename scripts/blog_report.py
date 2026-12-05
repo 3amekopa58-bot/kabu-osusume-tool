@@ -16,12 +16,14 @@ import pandas as pd
 DATA_DIR = Path(__file__).resolve().parent.parent / "blog" / "data"
 
 CANDIDATES = {
-    "page": ["ページタイトル", "ページパス", "ページ", "タイトル", "記事", "page title", "page path",
+    "page": ["pageTitle", "ページタイトル", "ページパス", "ページ", "タイトル", "記事", "page title", "page path",
              "page", "title", "url"],
-    "views": ["表示回数", "ページビュー", "pv", "views", "pageviews", "閲覧数", "アクセス数"],
-    "users": ["ユーザー", "アクティブユーザー", "users", "active users", "ユニークユーザー", "uu"],
+    "views": ["screenPageViews", "表示回数", "ページビュー", "pv", "views", "pageviews", "閲覧数", "アクセス数"],
+    "users": ["totalUsers", "activeUsers", "ユーザー", "アクティブユーザー", "users", "active users", "ユニークユーザー", "uu"],
     "date": ["日付", "日", "date", "day"],
-    "time": ["平均エンゲージメント時間", "平均滞在時間", "average engagement time", "avg. session duration"],
+    "channel": ["sessionDefaultChannelGroup", "デフォルト チャネル グループ", "channel", "流入元"],
+    "sessions": ["sessions", "セッション"],
+    "time": ["userEngagementDuration", "平均エンゲージメント時間", "平均滞在時間", "average engagement time", "avg. session duration"],
 }
 
 
@@ -34,12 +36,22 @@ def pick(df, key):
 
 
 def read_csv(path):
+    """先頭に説明行（GA4 Reports Builderの Last Run On 等）があっても、見出し行を探して読む"""
+    import csv, io
+    text = None
     for enc in ("utf-8-sig", "cp932"):
         try:
-            return pd.read_csv(path, encoding=enc, comment="#")
+            text = Path(path).read_text(encoding=enc)
+            break
         except UnicodeDecodeError:
             continue
-    raise SystemExit(f"文字コードを判別できません: {path}")
+    if text is None:
+        raise SystemExit(f"文字コードを判別できません: {path}")
+    rows = list(csv.reader(io.StringIO(text)))
+    keys = {c.lower() for k in ("page", "views", "date", "channel") for c in CANDIDATES[k]}
+    start = next((i for i, r in enumerate(rows) if sum(c.strip().lower() in keys for c in r) >= 2), 0)
+    body = [r for r in rows[start:] if any(c.strip() for c in r)]
+    return pd.DataFrame(body[1:], columns=[c.strip() for c in body[0]])
 
 
 def main():
@@ -53,7 +65,7 @@ def main():
         path = files[-1]
 
     df = read_csv(path)
-    page, views, users, date, tm = (pick(df, k) for k in ("page", "views", "users", "date", "time"))
+    page, views, users, date, tm, ch = (pick(df, k) for k in ("page", "views", "users", "date", "time", "channel"))
     print(f"# ブログ解析レポート（下書き）\n\n- 入力: `{path.name}`（{len(df)}行）")
     print(f"- 判別した列: 記事={page} / 閲覧={views} / ユーザー={users} / 日付={date} / 滞在={tm}")
     if views is None:
@@ -79,6 +91,12 @@ def main():
                 print(f"- {int(cur):,} vs {int(prev):,}（{(cur / prev - 1) * 100:+.1f}%）")
             else:
                 print(f"- 直近7日 {int(cur):,}／前の7日はデータなし")
+
+    if ch and views:
+        c = df.groupby(ch)[views].sum().sort_values(ascending=False)
+        print("\n## 流入チャネル別の閲覧")
+        for k, v in c.items():
+            print(f"- {k} — {int(v):,}（{v / c.sum() * 100:.0f}%）")
 
     if page:
         g = df.groupby(page)[views].sum().sort_values(ascending=False)
